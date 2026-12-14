@@ -92,6 +92,12 @@ export class CacheManager {
 
   private adGridSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** Whether the persisted grid has been loaded this session (cold saves must not wipe it). */
+  private adGridLoaded = false;
+
+  /** Bumped per refreshAdGridFilters sweep; older sweeps drop their results. */
+  private gridFilterGen = 0;
+
   protected lastFetch = Date.now();
 
   protected fetchLog: Record<string, number> = emptyMap();
@@ -122,36 +128,16 @@ export class CacheManager {
   }
 
   /**
-   * Whether the smart filters hide a character using only what is already in
-   * memory: their stored verdict if the profile cache still holds it, otherwise
-   * the chat-gender filters. Decisive in both directions when it answers.
-   * @param name Character to judge.
-   */
-  private isGridPosterFiltered(name: string): boolean | undefined {
-    const cached = this.profileCache.getSync(name);
-
-    if (cached) return cached.match.isFiltered;
-
-    // ^ isFiltered is an OR, so a gender match is decisive without a profile
-    const character = core.characters.get(name);
-    const filters = core.state.settings.risingFilter;
-
-    if (character && isFilteredByChatGender(character, filters)) return true;
-
-    return undefined; // ^ Unknown; a disk read would be needed
-  }
-
-  /**
    * Records an ad for the posters grid, keeping only the newest posting per
-   * character. Messages that are not ads are left untouched, and posters the
-   * smart filters hide are not stored at all.
+   * character. Messages that are not ads are left untouched. All ads are
+   * stored — posters hidden by the smart filters stay as tombstones so a
+   * filter relaxation can restore the tile — and visibility is decided at
+   * render time from the attached verdict.
    * @param channelId Channel the ad was posted in.
    * @param message The ad message.
    */
   recordAdForGrid(channelId: string, message: Conversation.Message): void {
     if (message.type !== Message.Type.Ad || !message.sender) return;
-
-    if (this.isGridPosterFiltered(message.sender.name) === true) return;
 
     const posting: GridAdPosting = {
       channelId,
@@ -195,13 +181,16 @@ export class CacheManager {
   }
 
   /**
-   * Loads the persisted ad-poster grid from disk into the cache, then prunes the
-   * posters the current smart filters hide. The grid file is shared across
-   * characters and settings, so a persisted poster may no longer be allowed.
+   * Loads the persisted ad-poster grid from disk into the cache, then refreshes
+   * the stored verdicts against the current smart filters in the background.
+   * Safe to call before a connection is established — the refresh skips until
+   * the own character is known. The grid file is shared across characters and
+   * settings, so a persisted poster may no longer be allowed.
    * @internal
    */
   loadAdGrid(): void {
     this.adGridCache.load(getAdGrid());
+    this.adGridLoaded = true;
 
     // ^ Background sweep; the grid is opened later, so it can settle lazily
     void this.refreshAdGridFilters();
@@ -233,9 +222,10 @@ export class CacheManager {
 
     const serialized = this.adGridCache.serialize();
 
-    // ^ Never overwrite the shared file with an empty grid, so a cold start
-    // (whose stop() runs before the persisted grid is loaded) cannot wipe it.
-    if (Object.keys(serialized).length === 0) return;
+    // ^ While the persisted grid is not loaded yet an empty cache means "we
+    // know nothing", not "we cleared everything": a cold stop() must not wipe
+    // the file. Once loaded, an empty grid is a real clearing and is written.
+    if (Object.keys(serialized).length === 0 && !this.adGridLoaded) return;
 
     saveAdGrid(serialized);
   }
@@ -326,8 +316,9 @@ export class CacheManager {
       const c = await methods.characterData(name, -1, true);
       const r = await this.profileCache.register(c);
 
-      // ^ The only path that hits the website for a profile; log it so cache
-      // growth and queue churn can be traced from the logs alone
+      // ^ The cache queue's only path that hits the website for a profile
+      // (own-profile load, previews and profile analysis fetch separately);
+      // log it so cache growth and queue churn can be traced from the logs alone
       log.info('profile.cache.fetch', {
         name: c.character.name
       });
@@ -869,13 +860,24 @@ export class CacheManager {
    * whose profile has already left the in-memory cache would otherwise keep the
    * verdict from the settings that were active when it was scored. Posters still
    * in the cache take the freshly recomputed verdict; the rest are judged by the
-   * chat-gender filters, then by the disk store, and an unhidden poster whose
-   * verdict could not be judged is requeued so its score arrives through
-   * {@link updateAdScoringForProfile | `updateAdScoringForProfile`}.
+   * chat-gender filters, then by the disk store, and a poster whose verdict
+   * could not be judged is requeued so its score arrives through
+   * {@link updateAdScoringForProfile | `updateAdScoringForProfile`}. Hidden
+   * posters are kept as tombstones, so a relaxation that un-hides them restores
+   * the tile instead of waiting for a fresh ad.
    */
   async refreshAdGridFilters(): Promise<void> {
+    // ^ Runs from loadAdGrid before a connection exists; the own-name check
+    // below needs it, so skip until login (start() runs it again post-connect)
+    if (!core.characters.ownCharacter) return;
+
     const filters = core.state.settings.risingFilter;
     const ownName = core.characters.ownCharacter.name;
+
+    // ^ Only the newest sweep wins: results computed under older settings must
+    // not overwrite fresher verdicts when filter changes arrive in quick
+    // succession or a fetch completes mid-sweep
+    const generation = ++this.gridFilterGen;
 
     const unresolved: string[] = [];
 
@@ -901,23 +903,34 @@ export class CacheManager {
       unresolved.push(poster.name);
     });
 
-    // ^ Slow path: the disk store decides the rest, at low priority so a full
-    // grid cannot stall interactive store requests
-    for (const name of unresolved) {
-      const filtered = await this.profileCache.isFilteredFromStore(name, 'low');
+    // ^ Slow path: the disk store decides the rest. Issued together at low
+    // priority so a full grid cannot stall interactive store requests, and each
+    // result is dropped if a newer sweep has started in the meantime
+    await Promise.all(
+      unresolved.map(async name => {
+        const filtered = await this.profileCache.isFilteredFromStore(
+          name,
+          'low'
+        );
 
-      // ^ Nothing on disk yet: queue the fetch so the profile can be judged,
-      // otherwise the poster would stay in the grid indefinitely
-      if (filtered === null) {
-        await this.queueForFetching(name, false, undefined, 'low');
-        continue;
-      }
+        if (generation !== this.gridFilterGen) return;
 
-      this.adGridCache.setFiltered(name, filtered);
+        // ^ Nothing on disk yet: queue the fetch so the profile can be judged,
+        // otherwise the poster would stay unscored indefinitely. (A no-op when
+        // profile matching is disabled; the verdict then stays unknown and the
+        // gender fallback governs visibility.)
+        if (filtered === null) {
+          void this.queueForFetching(name, false, undefined, 'low');
+          return;
+        }
 
-      // ^ Unhidden but unscored: let the fetch fill the tile back in
-      if (!filtered) await this.queueForFetching(name, false, undefined, 'low');
-    }
+        this.adGridCache.setFiltered(name, filtered);
+
+        // ^ Unhidden but unscored: the fetch fills the tile's score back in
+        if (!filtered)
+          void this.queueForFetching(name, false, undefined, 'low');
+      })
+    );
   }
 
   // refreshes the filtered and matching status for any profiles that were no longer in memory
@@ -964,6 +977,10 @@ export class CacheManager {
     }
 
     void this.saveAdGrid();
+
+    // ^ Cold stop() must not wipe the persisted grid; only a session that
+    // loaded it may write an empty cache
+    this.adGridLoaded = false;
 
     this.hasStarted = false;
 

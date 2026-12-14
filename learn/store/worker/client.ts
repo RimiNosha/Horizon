@@ -19,6 +19,7 @@ export interface WaiterDef {
 /** A low-priority request that hasn't reached the worker yet. */
 interface DeferredRequest {
   id: string;
+  added: Date;
   resolve(result?: any): void;
   reject(result?: any): void;
   request: IndexedRequest;
@@ -28,6 +29,14 @@ export class WorkerClient {
   // @ts-ignore
   private _isVue = true;
 
+  /**
+   * @constant
+   * How long a parked low-priority request may wait for an idle worker before
+   * it is released alongside normal traffic. Without this, steady normal
+   * requests would starve background work indefinitely.
+   */
+  private static readonly LOW_RELEASE_GRACE_MS = 2000;
+
   private readonly worker: Worker;
 
   private idCounter = 0;
@@ -36,6 +45,9 @@ export class WorkerClient {
 
   /** Background requests parked until the main queue drains. */
   private deferred: DeferredRequest[] = [];
+
+  /** Released background requests still in flight; at most one at a time. */
+  private deferredInFlight = new Set<string>();
 
   constructor(jsFile: string) {
     this.worker = new Worker(jsFile);
@@ -103,6 +115,8 @@ export class WorkerClient {
   private clearWaiter(id: string, flush = true): void {
     this.waiters = _.filter(this.waiters, w => w.id !== id);
 
+    this.deferredInFlight.delete(id);
+
     // log.silly('store.worker.waiter.clear', this.waiters.length);
 
     // ^ The worker is free again; let parked background work advance
@@ -112,14 +126,26 @@ export class WorkerClient {
   }
 
   /**
-   * Releases low-priority requests only while nothing else is in flight, and one
-   * at a time. Rendering a busy channel can fire hundreds of profile lookups at
-   * once (ad grid tiles, member rows); posting all of them immediately floods the
-   * worker with concurrent IndexedDB transactions and stalls interactive requests.
+   * Releases low-priority requests while nothing else is in flight — or, once
+   * one has waited {@link WorkerClient.LOW_RELEASE_GRACE_MS} without the worker
+   * going idle, one background request at a time alongside normal traffic so
+   * sustained normal requests cannot starve the parked work forever.
+   * Rendering a busy channel can fire hundreds of profile lookups at once (ad
+   * grid tiles, member rows); posting all of them immediately floods the
+   * worker with concurrent IndexedDB transactions and stalls interactive
+   * requests.
    */
   private flushDeferred(): void {
-    while (this.waiters.length === 0 && this.deferred.length > 0) {
+    while (
+      this.deferred.length > 0 &&
+      (this.waiters.length === 0 ||
+        (this.deferredInFlight.size === 0 &&
+          Date.now() - this.deferred[0].added.getTime() >=
+            WorkerClient.LOW_RELEASE_GRACE_MS))
+    ) {
       const next = this.deferred.shift()!;
+
+      this.deferredInFlight.add(next.id);
 
       try {
         this.when(next.id, next.resolve, next.reject, next.request);
@@ -127,6 +153,7 @@ export class WorkerClient {
         this.worker.postMessage(next.request);
       } catch (err) {
         next.reject(err);
+        this.deferredInFlight.delete(next.id);
         // Don't flush from here; the loop below keeps draining
         this.clearWaiter(next.id, false);
       }
@@ -148,8 +175,15 @@ export class WorkerClient {
 
     return new Promise((resolve, reject) => {
       if (priority === 'low') {
-        // ^ Wait for the main queue to complete before touching the worker
-        this.deferred.push({ id, resolve, reject, request });
+        // ^ Wait for the main queue to complete (or the release grace to elapse)
+        // before touching the worker
+        this.deferred.push({
+          id,
+          added: new Date(),
+          resolve,
+          reject,
+          request
+        });
 
         this.flushDeferred();
         return;

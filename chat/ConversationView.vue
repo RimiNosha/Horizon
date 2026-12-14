@@ -357,11 +357,13 @@
         </span>
       </template>
     </div>
-    <!-- ^ Characters that posted ads here; their ads are previewed on hover -->
+    <!-- ^ Characters that posted ads here; their ads are previewed on hover.
+         Leaving the grid clears the hover (tiles keep it while crossing gaps). -->
     <div
       class="border-top ads-grid hidden-scrollbar"
       style="flex: 1; overflow: auto; margin-top: 2px"
       v-show="showAdGrid && isChannel(conversation)"
+      @mouseleave="clearPosterHover()"
     >
       <template v-if="adPosters.length">
         <div class="ads-grid-inner">
@@ -394,7 +396,7 @@
               class="ads-grid-name"
               :character="poster.character"
               :channel="conversation.channel"
-              :match="false"
+              :match="true"
               :isMarkerShown="shouldShowMarker"
             ></user>
           </div>
@@ -613,7 +615,6 @@
   import { kinkMatchWeights, Scoring } from '../learn/matcher-types';
   import { GridPoster } from '../learn/ad-grid-cache';
   import { isFilteredByChatGender } from '../learn/filter/smart-filter';
-  import { hasActiveSmartFilters } from '../learn/filter/types';
   import ConversationAdSettings from './ads/ConversationAdSettings.vue';
   import core from './core';
   import {
@@ -638,24 +639,6 @@
   import { UserInterfaceBBCodeParser } from '../bbcode/user-interface';
 
   const UIBbcodeParser = new UserInterfaceBBCodeParser();
-
-  // ^ Mirrors UserView.getMatchScoreTitle, keyed on the score class string.
-  function getMatchScoreLabel(scoreClass: string): string {
-    switch (scoreClass) {
-      case 'perfect':
-        return 'Perfect';
-      case 'match':
-        return 'Great';
-      case 'weak-match':
-        return 'Good';
-      case 'weak-mismatch':
-        return 'Maybe';
-      case 'mismatch':
-        return 'No';
-      default:
-        return '';
-    }
-  }
 
   export default Vue.extend({
     components: {
@@ -751,22 +734,22 @@
       },
 
       // ^ One tile per character that posted an ad in this channel, oldest ad
-      // first so newer posters append to the end. Posters the smart filters hide
-      // are dropped by the ad grid cache itself. The tile carries the matcher
-      // verdict kept in that cache plus the character, so rendering never reads
-      // the profile cache and never pulls a full profile back into memory.
+      // first so newer posters append to the end. Posters the smart filters
+      // hide are filtered out here from the verdict kept in the ad grid cache
+      // (which keeps hidden posters so a filter relaxation brings them back).
+      // The tile carries that verdict plus the character, so rendering never
+      // reads the profile cache and never pulls a full profile back into memory.
       adPosters(): ReadonlyArray<{
         name: string;
         text: string;
         time: Date;
         character: Character;
         scoreClass: string;
-        scoreLabel: string;
       }> {
         if (!this.isChannel(this.conversation)) return [];
 
         // ^ Touch the tick so the grid recomputes as scores arrive and as new
-        // ads are recorded (older than six hours are pruned by the cache)
+        // ads are recorded (older than twelve hours are pruned by the cache)
         void this.scoreTick;
 
         const posters = core.cache.adGridCache.getPosters(
@@ -788,8 +771,7 @@
               text: poster.text,
               time: poster.time,
               character: this.posterCharacter(poster.name),
-              scoreClass,
-              scoreLabel: scoreClass ? getMatchScoreLabel(scoreClass) : ''
+              scoreClass
             };
           });
       },
@@ -1030,6 +1012,9 @@
         this.showAdGrid = false;
         this.hoveredPoster = undefined;
         this.pinnedPoster = undefined;
+        // ^ Allow posters whose fetch failed to be asked for again in the next
+        // channel; the dedup set only guards against per-render re-queueing
+        this.requestedPosters.clear();
 
         if (!anyDialogsShown) (<Editor>this.$refs['textBox']).focus();
         this.$nextTick(() =>
@@ -1276,19 +1261,27 @@
           ? this.conversation.channel
           : undefined;
 
-        void core.cache.addProfile(poster.name, channel?.id, 'low');
+        // ^ A failed fetch must not block the poster forever: drop the mark so
+        // a later recomputation can retry it
+        core.cache
+          .addProfile(poster.name, channel?.id, 'low')
+          .catch((err: unknown) => {
+            this.requestedPosters.delete(poster.name);
+            log.error('chat.grid.poster.profile.err', {
+              poster: poster.name,
+              err
+            });
+          });
       },
 
-      // ^ Mirrors UserList.getFilteredMembers: hide posters the smart filters
-      // match, using the grid's own copy of the verdict so a filter change
-      // hides them without reaching into the profile cache. A poster with no
-      // verdict can only be judged by chat gender, so ask for its profile:
-      // without one it would never be hidden.
+      // ^ Hide posters the smart filters match, always (the grid has its own
+      // visibility rule, independent of hideChannelMembers in the member list).
+      // Uses the grid's own copy of the verdict, so a filter change hides them
+      // without reaching into the profile cache. A poster with no verdict can
+      // only be judged by chat gender, so ask for its profile: without one it
+      // would never be hidden.
       isPosterFiltered(poster: GridPoster): boolean {
         const filters = core.state.settings.risingFilter;
-        if (!filters.hideChannelMembers || !hasActiveSmartFilters(filters)) {
-          return false;
-        }
 
         if (poster.profile) return poster.profile.isFiltered;
 
@@ -1333,6 +1326,8 @@
         this.showAdGrid = !this.showAdGrid;
         this.hoveredPoster = undefined;
         this.pinnedPoster = undefined;
+        // ^ Reopening the grid retries posters whose fetch failed meanwhile
+        this.requestedPosters.clear();
         // ^ Force a score recompute whenever the grid is opened
         this.scoreTick++;
 
@@ -1359,14 +1354,11 @@
         this.hoveredPoster = poster;
       },
 
-      clearPosterHover(poster: { name: string }): void {
-        // ^ A pinned ad stays open after the pointer leaves the tile.
+      clearPosterHover(): void {
+        // ^ A pinned ad stays open after the pointer leaves the grid.
         if (this.pinnedPoster) return;
 
-        // ^ Ignore a stale leave when the pointer already moved to another tile
-        if (this.hoveredPoster?.name === poster.name) {
-          this.hoveredPoster = undefined;
-        }
+        this.hoveredPoster = undefined;
       },
 
       togglePin(poster: { name: string; text: string; time: Date }): void {
@@ -1735,42 +1727,21 @@
       display: block;
     }
 
-    .ads-grid-score {
-      font-size: 11px;
-      border-radius: 3px;
-      padding: 1px 4px;
-      line-height: 1;
-    }
-
     // ^ Follow the matcher colors so the grid reads like the chat itself.
+    // (The score label itself is rendered by the tile's UserView match chip.)
     .ads-grid-tile.score-perfect {
       border-left: solid 3px var(--scorePerfectMatchBg);
       background-color: var(--scoreFadedPerfectMatchBg);
-
-      .ads-grid-score {
-        background-color: var(--scorePerfectMatchBg);
-        color: var(--scorePerfectMatchFg);
-      }
     }
 
     .ads-grid-tile.score-match {
       border-left: solid 3px var(--scoreStandoutMatchBorderColor);
       background-color: var(--scoreMatchBgFaint);
-
-      .ads-grid-score {
-        background-color: var(--scoreMatchBg);
-        color: var(--scoreMatchFg);
-      }
     }
 
     .ads-grid-tile.score-weak-match {
       border-left: solid 3px var(--scoreStandoutWeakMatchBorderColor);
       background-color: var(--scoreWeakMatchBgFaint);
-
-      .ads-grid-score {
-        background-color: var(--scoreWeakMatchBg);
-        color: var(--scoreWeakMatchFg);
-      }
     }
 
     .ads-grid-tile.score-neutral {
@@ -1780,21 +1751,11 @@
     .ads-grid-tile.score-weak-mismatch {
       border-left: solid 3px var(--scoreStandoutWeakMismatchBorderColor);
       background-color: var(--scoreWeakMismatchBgFaint);
-
-      .ads-grid-score {
-        background-color: var(--scoreWeakMismatchBg);
-        color: var(--scoreWeakMismatchFg);
-      }
     }
 
     .ads-grid-tile.score-mismatch {
       border-left: solid 3px var(--scoreStandoutMismatchBorderColor);
       background-color: var(--scoreMismatchBgFaint);
-
-      .ads-grid-score {
-        background-color: var(--scoreMismatchBg);
-        color: var(--scoreMismatchFg);
-      }
     }
   }
 

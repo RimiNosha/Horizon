@@ -663,7 +663,9 @@ export class Matcher {
     //      score,
     //      theyAreAnthro ? 'furry pairings' : theyAreHuman ? 'human pairings' : ''
     //    );
-    return this.formatScoring(Scoring.WEAK_MATCH, 'species resolution sucks');
+    // ^ Placeholder until the commented-out logic above is restored; this text
+    // is user-visible ("Likes <span>…</span>"), so keep it descriptive
+    return this.formatScoring(Scoring.WEAK_MATCH, 'furry pairings');
   }
 
   private resolveKinkScore(pronoun: string): Score {

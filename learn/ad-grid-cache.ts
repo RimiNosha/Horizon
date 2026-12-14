@@ -3,41 +3,59 @@
  * Keeps the most recent ad each character posted in a channel, so the ad
  * posters grid can show ads that are no longer in the visible message list
  * (for example after reconnecting or scrolling back). Postings older than
- * {@link AdGridCache.MAX_AGE_MS} are dropped, and the cache is persisted to
- * disk so it survives restarts and carries over across characters.
+ * {@link AdGridRecord.MAX_AGE_MS} are dropped, and the cache is persisted to
+ * disk so it survives restarts.
+ *
+ * NOTE: the on-disk file is shared by every character on this install (see
+ * `getAdGridFile`), so poster names and ad text posted by one character are
+ * visible in another character's grid. This is intentional carry-over; wipe
+ * the file to clear it completely.
  */
 
 import { emptyMap } from '../fchat/common';
 import { Cache } from './cache';
 import { CharacterMatchSummary } from './profile-cache';
+import { Scoring } from './matcher-types';
 
 export interface GridAdPosting {
   channelId: string;
   name: string;
   message: string;
   time: Date;
+  /**
+   * When this character was first seen posting in the channel. Used only for
+   * sort position; expiry always tracks the newest posting.
+   */
+  seen?: Date;
 }
 
 export interface GridPoster {
   name: string;
   text: string;
+  /** The newest posting time: drives expiry and the displayed timestamp. */
   time: Date;
+  /** First sighting in the grid: keeps sort position stable across re-posts. */
+  seen: Date;
   /**
    * The matcher verdict for this poster, kept here so the grid can render
    * scores and filter state without pulling the full profile back into the
-   * in-memory {@link ProfileCache}. Absent until the profile resolves.
+   * in-memory {@link ProfileCache}. Always an independent copy: mutating it
+   * must never touch the profile cache's live record. Absent until the
+   * profile resolves.
    */
   profile?: CharacterMatchSummary;
 }
 
 /**
- * A poster in the on-disk format, with the posting time serialized as an ISO
- * string so it survives JSON round-tripping.
+ * A poster in the on-disk format, with the posting times serialized as ISO
+ * strings so they survive JSON round-tripping. `seen` is absent in files
+ * written before sort-position tracking existed.
  */
 export interface RawGridPoster {
   name: string;
   text: string;
   time: string;
+  seen?: string;
 }
 
 export class AdGridRecord {
@@ -50,7 +68,9 @@ export class AdGridRecord {
   private readonly posters = new Map<string, GridPoster>();
 
   /**
-   * Records an ad, keeping only the newest posting per character.
+   * Records an ad, keeping only the newest posting per character. The newest
+   * time drives expiry and display, while the first-sighting `seen` time keeps
+   * the poster's sort position stable across re-posts.
    * @param ad The ad that was just posted in this channel.
    * @internal
    */
@@ -63,14 +83,16 @@ export class AdGridRecord {
     this.posters.set(key, {
       name: ad.name,
       text: ad.message,
-      time: previous?.time || ad.time, // Don't bring posters back to the bottom if we've already seen them
+      time: ad.time,
+      seen: ad.seen ?? previous?.seen ?? previous?.time ?? ad.time,
       profile: previous?.profile
     });
   }
 
   /**
-   * Attaches a matcher verdict to this channel's poster, dropping the poster
-   * entirely when the smart filters hide them.
+   * Attaches a copy of a matcher verdict to this channel's poster. Filtered
+   * posters are kept (hidden at render time) so a later filter relaxation can
+   * bring the tile back without waiting for a fresh ad.
    * @param name Character the verdict belongs to.
    * @param match Score and filter state from the profile cache.
    * @internal
@@ -78,19 +100,15 @@ export class AdGridRecord {
   setProfile(name: string, match: CharacterMatchSummary): void {
     const key = Cache.nameKey(name);
 
-    // ^ Hidden posters don't belong in the grid at all
-    if (match.isFiltered) {
-      this.posters.delete(key);
-      return;
-    }
-
     const poster = this.posters.get(key);
-    if (poster) poster.profile = match;
+    if (poster) poster.profile = { ...match };
   }
 
   /**
    * Re-applies only the filter half of a poster's verdict, keeping its score.
-   * Hidden posters are dropped; unhidden ones keep the tile and its score.
+   * The poster is kept either way: hidden posters stay as tombstones so a
+   * relaxation restores the tile, and an undecided poster gets a verdict copy
+   * even when its score is still unknown.
    * @param name Character the verdict belongs to.
    * @param filtered Whether the smart filters hide them under the new settings.
    * @internal
@@ -101,17 +119,15 @@ export class AdGridRecord {
 
     if (!poster) return;
 
-    if (filtered) {
-      this.posters.delete(key);
-      return;
-    }
-
-    if (poster.profile) poster.profile.isFiltered = false;
+    poster.profile = poster.profile
+      ? { ...poster.profile, isFiltered: filtered }
+      : { matchScore: Scoring.NEUTRAL, searchScore: 0, isFiltered: filtered };
   }
 
   /**
-   * Returns the posters still within {@link AdGridRecord.MAX_AGE_MS}, dropping
-   * the ones that have aged out as we read them.
+   * Returns the posters whose newest posting is still within
+   * {@link AdGridRecord.MAX_AGE_MS}, dropping the ones that have aged out as
+   * we read them. Sorted by first sighting so re-posting never moves a tile.
    * @internal
    */
   getFresh(): GridPoster[] {
@@ -122,7 +138,7 @@ export class AdGridRecord {
     }
 
     return [...this.posters.values()].sort(
-      (a, b) => a.time.getTime() - b.time.getTime()
+      (a, b) => a.seen.getTime() - b.seen.getTime()
     );
   }
 
@@ -135,7 +151,8 @@ export class AdGridRecord {
     return this.getFresh().map(p => ({
       name: p.name,
       text: p.text,
-      time: p.time.toISOString()
+      time: p.time.toISOString(),
+      seen: p.seen.toISOString()
     }));
   }
 
@@ -193,10 +210,11 @@ export class AdGridCache extends Cache<AdGridRecord> {
   }
 
   /**
-   * Distributes a matcher verdict to every channel's poster for a character,
-   * forgetting the poster wherever the smart filters hide them. This is the
-   * secondary store the ad grid renders from, so the grid does not need the
-   * full profile to stay resident in the {@link ProfileCache}.
+   * Distributes a copy of a matcher verdict to every channel's poster for a
+   * character. Filtered posters are kept but flagged, so the renderer can hide
+   * them and a filter relaxation can restore them. This is the secondary store
+   * the ad grid renders from, so the grid does not need the full profile to
+   * stay resident in the {@link ProfileCache}.
    * @param name Character the verdict belongs to.
    * @param match Score and filter state from the profile cache.
    */
@@ -206,9 +224,10 @@ export class AdGridCache extends Cache<AdGridRecord> {
 
   /**
    * Re-applies the filter half of a character's verdict in every channel,
-   * forgetting them where the smart filters now hide them and keeping their
-   * score where they don't. This is how a filter change reaches posters whose
-   * profile has already left the in-memory profile cache.
+   * flagging them hidden where the smart filters hide them and keeping their
+   * score and tile everywhere else — a hidden poster stays a tombstone so a
+   * relaxation brings the tile back. This is how a filter change reaches
+   * posters whose profile has already left the in-memory profile cache.
    * @param name Character the verdict belongs to.
    * @param filtered Whether the new settings hide them.
    */
@@ -267,11 +286,18 @@ export class AdGridCache extends Cache<AdGridRecord> {
         const time = new Date(posting.time);
         if (isNaN(time.getTime()) || time.getTime() < cutoff) continue;
 
+        // ^ Files written before `seen` existed sort by their posting time
+        const seenRaw =
+          typeof posting.seen === 'string' ? new Date(posting.seen) : null;
+        const seen =
+          seenRaw !== null && !isNaN(seenRaw.getTime()) ? seenRaw : time;
+
         this.register({
           channelId,
           name: posting.name,
           message: posting.text,
-          time
+          time,
+          seen
         });
       }
     }

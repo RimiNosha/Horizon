@@ -469,6 +469,14 @@ export function getDrafts(): any {
  * Gets the file path for the shared ad-poster grid cache. It lives at the root
  * of the log directory (not under a character folder) so the same ads carry
  * over across characters and app restarts.
+ *
+ * PRIVACY NOTE: the file is deliberately shared, so ad text, poster names and
+ * the stored filter verdicts and analysis scores are visible under every
+ * character — the verdicts were judged against whichever character's settings
+ * wrote them. {@link CacheManager.refreshAdGridFilters} re-judges visibility
+ * against the current smart filters on load; the attached scores and analysis
+ * are re-derived by the renderers, but they do cross characters. Delete the
+ * file (or reset the grid cache) to clear it for everyone.
  * @function
  */
 function getAdGridFile(this: void): string {
